@@ -1,0 +1,12 @@
+{
+  "name": "couch-browser",
+  "version": "1.0.0",
+  "description": "Open any website on a Samsung TV with a remote-controlled cursor, popup blocking and a redirect guard.",
+  "packageType": "mods",
+  "appName": "Couch Browser",
+  "websiteURL": "http://127.0.0.1:8081/couch",
+  "main": "couch.js",
+  "keys": ["MediaPlayPause", "MediaPlay", "MediaPause", "MediaFastForward", "MediaRewind", "ChannelUp", "ChannelDown", "ColorF0Red"],
+  "scripts": { "test": "node test/run.js" },
+  "license": "MIT"
+}
