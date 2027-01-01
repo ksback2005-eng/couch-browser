@@ -1,6 +1,6 @@
 {
   "name": "couch-browser",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Open any website on a Samsung TV with a remote-controlled cursor, popup blocking and a redirect guard.",
   "packageType": "mods",
   "appName": "Couch Browser",

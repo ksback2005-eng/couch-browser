@@ -40,12 +40,16 @@
   }
   function parse(u) { try { return new URL(u, document.baseURI); } catch (e) { return null; } }
   function isWeb(u) { return !!u && /^https?:$/.test(u.protocol); }
-  function isAd(u) {
+  var AD_MAP = {};
+  AD_HOSTS.forEach(function (d) { AD_MAP[d] = 1; });
+  function isAd(u) { // runs for every script and request, so no URL parsing
     if (!blocking || !u) return false;
-    var p = parse(u);
-    if (!isWeb(p)) return false;
-    var h = p.hostname;
-    return AD_HOSTS.some(function (d) { return h === d || h.slice(-d.length - 1) === '.' + d; });
+    var m = /^(?:https?:)?\/\/([^\/:?#]+)/i.exec(u);
+    for (var h = m && m[1].toLowerCase(); h; h = h.slice(h.indexOf('.') + 1)) {
+      if (AD_MAP[h] === 1) return true;
+      if (h.indexOf('.') === -1) return false;
+    }
+    return false;
   }
   function onRoot(fn) {
     if (document.documentElement) return fn();
@@ -135,15 +139,20 @@
         d.set.call(this, v);
       } });
   });
+  function dropAds(nodes) {
+    for (var i = nodes.length - 1; i >= 0; i--) if (isAd(nodes[i].src)) nodes[i].remove();
+  }
   new MutationObserver(function (list) {
     if (!blocking) return;
-    list.forEach(function (m) {
-      [].forEach.call(m.addedNodes, function (n) {
-        if (n.nodeType !== 1) return;
-        var all = [n].concat([].slice.call(n.querySelectorAll('iframe,script,img')));
-        all.forEach(function (x) { if (/^(IFRAME|SCRIPT|IMG)$/.test(x.tagName) && isAd(x.src)) x.remove(); });
-      });
-    });
+    for (var i = 0; i < list.length; i++) {
+      var added = list[i].addedNodes;
+      for (var j = 0; j < added.length; j++) {
+        var n = added[j];
+        if (n.nodeType !== 1) continue;
+        if (n.tagName === 'IFRAME' || n.tagName === 'SCRIPT') { if (isAd(n.src)) n.remove(); }
+        else if (n.firstElementChild) { dropAds(n.getElementsByTagName('iframe')); dropAds(n.getElementsByTagName('script')); }
+      }
+    }
   }).observe(document, { childList: true, subtree: true });
 
   /* ================= fill the screen (replaces real fullscreen) ================= */
@@ -156,6 +165,7 @@
     'video.__couch_fill{object-fit:contain!important}' +
     '.__couch_up{transform:none!important;filter:none!important;perspective:none!important;contain:none!important;' +
     'will-change:auto!important;clip-path:none!important;z-index:2147483646!important;overflow:visible!important;opacity:1!important}' +
+    '*{backdrop-filter:none!important;text-shadow:none!important}' + // costly on TV graphics
     'ins.adsbygoogle,[id^="google_ads_"],[id^="div-gpt-ad"]{display:none!important}';
   function addCss(root, css) {
     try {
@@ -298,17 +308,20 @@
     if (el.tagName === 'IFRAME') return intoFrame(el, x, y, { t: 'hover' });
     fire(el, 'pointermove', x, y); fire(el, 'mousemove', x, y);
   }
+  // Smooth scrolling runs on the compositor, so it stays fluid while the page is busy.
+  function canScroll(el, dx, dy) {
+    if (dy) return dy < 0 ? el.scrollTop > 0 : el.scrollTop + el.clientHeight < el.scrollHeight - 1;
+    return dx < 0 ? el.scrollLeft > 0 : el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
+  }
   function scrollAt(x, y, dx, dy) {
     var el = pick(x, y);
     if (el && el.tagName === 'IFRAME' && !el.classList.contains('__couch_fill')) intoFrame(el, x, y, { t: 'scroll', dx: dx, dy: dy });
     for (; el && el !== document.body && el !== document.documentElement; el = el.parentElement || (el.getRootNode() || {}).host) {
-      var c = getComputedStyle(el), l = el.scrollLeft, t = el.scrollTop;
-      if ((dy && /auto|scroll/.test(c.overflowY)) || (dx && /auto|scroll/.test(c.overflowX))) {
-        el.scrollLeft += dx; el.scrollTop += dy;
-        if (el.scrollLeft !== l || el.scrollTop !== t) return;
-      }
+      if (!canScroll(el, dx, dy)) continue;
+      var c = getComputedStyle(el);
+      if (/auto|scroll/.test(dy ? c.overflowY : c.overflowX)) return el.scrollBy({ left: dx, top: dy, behavior: 'smooth' });
     }
-    window.scrollBy(dx, dy);
+    window.scrollBy({ left: dx, top: dy, behavior: 'smooth' });
   }
 
   /* ================= messages between frames ================= */
@@ -364,7 +377,7 @@
    * Everything below runs only in the main page.
    * ===================================================================== */
   var host, root, cursor, toastEl, panel = null, watch = false, steering = false;
-  var x = innerWidth / 2, y = innerHeight / 2, held = {}, raf = 0, speed = 0, idle = 0, okTimer = 0, okUsed = false;
+  var x = innerWidth / 2, y = innerHeight / 2, held = {}, move = null, edge = 0, idle = 0, okTimer = 0, okUsed = false;
 
   var UI_CSS = ':host{all:initial}*{box-sizing:border-box;font-family:SamsungOne,Roboto,"Segoe UI",Arial,sans-serif}' +
     '#c{position:fixed;left:0;top:0;width:34px;height:34px;margin:-17px 0 0 -17px;border-radius:50%;border:4px solid #fff;background:rgba(255,176,32,.9);' +
@@ -464,21 +477,46 @@
   }
 
   /* ---------- cursor movement ---------- */
-  var lastHover = 0;
-  function tick(now) {
-    raf = 0;
+  // While an arrow is held, one animation glides the cursor to the screen edge. The browser plays it on
+  // the graphics thread, so it stays smooth even when the page is blocking everything else.
+  var V0 = 260, V1 = 1500, RAMP = 0.9; // px/s at first, px/s at full speed, seconds to get there
+  function travelled(t) {
+    var a = (V1 - V0) / RAMP;
+    return t < RAMP ? V0 * t + a * t * t / 2 : (V0 + V1) / 2 * RAMP + V1 * (t - RAMP);
+  }
+  function at(t) {
+    var d = travelled(t);
+    return [Math.max(4, Math.min(innerWidth - 4, move.x + move.dx * d)), Math.max(4, Math.min(innerHeight - 4, move.y + move.dy * d))];
+  }
+  function css(p) { return 'translate3d(' + p[0] + 'px,' + p[1] + 'px,0)'; }
+  function stopMove() {
+    clearTimeout(edge);
+    if (!move) return;
+    var p = at(Math.min(move.end, (move.anim.currentTime || 0) / 1000)); // where it is on screen now
+    x = p[0]; y = p[1]; paint(); move.anim.cancel(); move = null;
+  }
+  function steerCursor() {
     var dx = (held[K.RIGHT] ? 1 : 0) - (held[K.LEFT] ? 1 : 0), dy = (held[K.DOWN] ? 1 : 0) - (held[K.UP] ? 1 : 0);
-    if (!dx && !dy) { speed = 0; hoverAt(x, y); return; }
-    speed = Math.min(26, speed ? speed + 0.7 : 7);
-    var nx = x + dx * speed, ny = y + dy * speed;
-    x = Math.max(4, Math.min(innerWidth - 4, nx)); y = Math.max(4, Math.min(innerHeight - 4, ny));
-    if (nx !== x || ny !== y) scrollAt(Math.max(5, Math.min(innerWidth - 5, x)), Math.max(5, Math.min(innerHeight - 5, y)), nx !== x ? dx * speed : 0, ny !== y ? dy * speed : 0);
-    paint();
-    if (now - lastHover > 90) { lastHover = now; hoverAt(x, y); }
-    raf = requestAnimationFrame(tick);
+    stopMove();
+    if (!dx && !dy) { hoverAt(x, y); return; }
+    move = { x: x, y: y, dx: dx, dy: dy, end: 0 };
+    var far = Math.max(dx ? (dx > 0 ? innerWidth - 4 - x : x - 4) : 0, dy ? (dy > 0 ? innerHeight - 4 - y : y - 4) : 0);
+    var frames = [], STEP = 0.05, n = 0;
+    while (travelled(n * STEP) < far) n++;
+    if (!n) { move = null; return pushEdge(dx, dy); }
+    move.end = n * STEP;
+    for (var i = 0; i <= n; i++) frames.push({ transform: css(at(i * STEP)) });
+    move.anim = cursor.animate(frames, { duration: move.end * 1000, fill: 'forwards' });
+    edge = setTimeout(function () { stopMove(); pushEdge(dx, dy); }, move.end * 1000);
+  }
+  function pushEdge(dx, dy) {
+    var ex = dx && (x <= 4 || x >= innerWidth - 4) ? dx : 0, ey = dy && (y <= 4 || y >= innerHeight - 4) ? dy : 0;
+    if (!ex && !ey) return;
+    scrollAt(Math.max(5, Math.min(innerWidth - 20, x)), Math.max(5, Math.min(innerHeight - 5, y)), ey ? 0 : ex * innerWidth * 0.3, ey * innerHeight * 0.4);
+    edge = setTimeout(function () { pushEdge(dx, dy); }, 320);
   }
   window.addEventListener('blur', function () {
-    held = {}; clearTimeout(okTimer);
+    held = {}; stopMove(); clearTimeout(okTimer); okTimer = 0;
     // Keep the remote talking to this page after a player grabs focus.
     setTimeout(function () { var a = document.activeElement; if (a && a.tagName === 'IFRAME') { a.blur(); window.focus(); } }, 50);
   });
@@ -487,7 +525,7 @@
   function key(code, down, repeat) {
     if (!root) return;
     if (code === K.OK) return okKey(down, repeat);
-    if (!down) { delete held[code]; return; }
+    if (!down) { if (held[code]) { delete held[code]; steerCursor(); } return; }
     var arrow = code >= 37 && code <= 40;
     if (panel || isHome) {
       var nav = panel ? panel.nav : homeNav;
@@ -504,9 +542,9 @@
         if (code === K.LEFT) video(-10); else if (code === K.RIGHT) video(10); else if (!repeat) steer(true);
         return;
       }
+      if (held[code]) return; // key repeat: the glide is already running
       if (watch) steer(true);
-      held[code] = 1;
-      if (!raf) raf = requestAnimationFrame(tick);
+      held[code] = 1; steerCursor();
       return;
     }
     if (code === K.FF) return video(30);
@@ -524,6 +562,7 @@
   function okKey(down, repeat) {
     if (down) {
       if (repeat || okTimer) return;
+      held = {}; stopMove();
       okUsed = false;
       okTimer = setTimeout(function () { okUsed = true; if (isHome) homeMenu(); else menu(); }, 650);
       return;
